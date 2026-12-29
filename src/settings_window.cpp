@@ -28,6 +28,26 @@ void Application::RefreshSettings() {
     SetLabel(GetDlgItem(settingsWindow, 103), Tr(L"随 Windows 启动", L"Start with Windows"));
     SetLabel(GetDlgItem(settingsWindow, 104), Tr(L"简体中文", L"English"));
     SetLabel(GetDlgItem(settingsWindow, 106), Tr(L"显示托盘图标", L"Show tray icon"));
+    SetLabel(GetDlgItem(settingsWindow, 107), Tr(L"退出程序", L"Exit"));
+    if (HWND updateControl = GetDlgItem(settingsWindow, 108)) {
+        using winpplus::updater::UpdatePhase;
+        std::wstring updText;
+        if (updateView.phase == UpdatePhase::Downloading) {
+            updText = updateView.progress.has_value()
+                          ? (chinese ? (L"下载中 " + std::to_wstring(*updateView.progress) + L"%")
+                                     : (L"Downloading " + std::to_wstring(*updateView.progress) + L"%"))
+                          : std::wstring(Tr(L"更新包下载中", L"Downloading…"));
+        } else if (updateView.ReadyToApply()) {
+            updText = chinese ? (L"升级 v" + updateView.version) : (L"Update v" + updateView.version);
+        } else if (updateView.phase == UpdatePhase::Applying) {
+            updText = Tr(L"升级中…", L"Updating…");
+        }
+        SetLabel(updateControl, updText.c_str());
+        EnableWindow(updateControl, updateView.ReadyToApply() ? TRUE : FALSE);
+        ShowWindow(updateControl, updateView.VisibleInUi() ? SW_SHOWNA : SW_HIDE);
+        if (!updateView.VisibleInUi() && settingsHover == 108)
+            settingsHover = -1;
+    }
     InvalidateRect(settingsWindow, nullptr, FALSE);
 }
 
@@ -69,10 +89,16 @@ void Application::SetSettingsHover(int id) {
     const int previous = settingsHover;
     settingsHover = id;
     for (int changed : {previous, id}) {
-        if (changed < 100 || changed > 104)
+        if ((changed < 100 || changed > 104) && changed != 107 && changed != 108)
             continue;
         RECT rect = modern_ui::GetSettingsControlRect(settingsWindow, changed);
         InvalidateRect(settingsWindow, &rect, FALSE);
+        if (changed == 108) {
+            RECT client{};
+            GetClientRect(settingsWindow, &client);
+            RECT statusBand{0, modern_ui::Scale(settingsWindow, 370), client.right, client.bottom};
+            InvalidateRect(settingsWindow, &statusBand, FALSE);
+        }
     }
 }
 
@@ -102,8 +128,22 @@ void Application::ActivateSetting(int id) {
             SetStatus(Tr(L"开机启动设置失败", L"Could not update startup setting"));
         }
     } else if (id == 106) {
+        const bool previous = showTrayIcon;
         showTrayIcon = !showTrayIcon;
-        AddTrayIcon();
+        if (!AddTrayIcon()) {
+            showTrayIcon = previous;
+            RefreshSettings();
+            return;
+        }
+    } else if (id == 107) {
+        if (trayWindow)
+            PostMessageW(trayWindow, WM_CLOSE, 0, 0);
+        else
+            PostQuitMessage(0);
+        return;
+    } else if (id == 108) {
+        TriggerUpdateRestart(true);
+        return;
     } else if (id == 104) {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING | (chinese ? MF_CHECKED : 0), 1, L"简体中文");
@@ -115,12 +155,28 @@ void Application::ActivateSetting(int id) {
         DestroyMenu(menu);
         if (!choice)
             return;
-        chinese = choice == 1;
-        CloseMenu();
-        SetStatus(customMode     ? Tr(L"自定义菜单已启用", L"Custom menu enabled")
-                  : optimizeMode ? Tr(L"系统菜单优化已启用", L"System menu optimization enabled")
-                                 : Tr(L"使用 Windows 默认菜单", L"Using the default Windows menu"));
+        ApplyLanguage(choice == 1);
+        return;
     }
+    SaveConfig();
+    RefreshSettings();
+}
+
+void Application::ApplyLanguage(bool useChinese) {
+    const bool hadConnectionFailure =
+        statusText == L"系统菜单连接失败" || statusText == L"System menu connection failed";
+    chinese = useChinese;
+    CloseMenu();
+    if (customMode)
+        SetStatus(Tr(L"自定义菜单已启用", L"Custom menu enabled"));
+    else if (optimizeMode)
+        SetStatus((nativeHook && nativeHook->Ready())
+                      ? Tr(L"系统菜单优化已启用", L"System menu optimization enabled")
+                      : ((nativeHook && nativeHook->LastError()) || hadConnectionFailure)
+                            ? Tr(L"系统菜单连接失败", L"System menu connection failed")
+                            : L"");
+    else
+        SetStatus(Tr(L"使用 Windows 默认菜单", L"Using the default Windows menu"));
     SaveConfig();
     RefreshSettings();
 }
@@ -166,9 +222,13 @@ LRESULT Application::SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         for (int id : kSettingsControls) {
-            HWND control = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0,
-                                         0, 1, 1, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+            const DWORD childStyle =
+                WS_CHILD | (id == 108 ? 0u : static_cast<DWORD>(WS_VISIBLE)) | WS_TABSTOP | BS_OWNERDRAW;
+            HWND control = CreateWindowW(L"BUTTON", L"", childStyle, 0, 0, 1, 1, hwnd,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                          GetModuleHandleW(nullptr), this);
+            if (id == 108 && control)
+                EnableWindow(control, FALSE);
             buttonProc = reinterpret_cast<WNDPROC>(
                 SetWindowLongPtrW(control, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SettingButtonCallback)));
         }
@@ -178,7 +238,7 @@ LRESULT Application::SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
         modern_ui::DrawSettings(hwnd, dc, chinese, optimizeMode, customMode, startupInfo.Enabled(), settingsHover,
-                                statusText, StartupHint(), showTrayIcon);
+                                statusText, StartupHint(), showTrayIcon, updateView);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -234,26 +294,82 @@ LRESULT Application::SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void Application::ShowSettings() {
-    if (!settingsWindow) {
-        HMONITOR monitor = ActiveMonitor(false);
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    auto computeBounds = [&](HMONITOR monitor) {
         MONITORINFO info{sizeof(info)};
         GetMonitorInfoW(monitor, &info);
         const UINT dpi = DpiForMonitor(monitor);
-        const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         RECT r{0, 0, MulDiv(modern_ui::kSettingsWidth, static_cast<int>(dpi), 96),
                MulDiv(modern_ui::kSettingsHeight, static_cast<int>(dpi), 96)};
         AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_APPWINDOW, dpi);
-        const int width = r.right - r.left, height = r.bottom - r.top,
-                  x = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2,
-                  y = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2;
+        const int width = r.right - r.left, height = r.bottom - r.top;
+        const int x = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
+        const int y = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2;
+        return RECT{x, y, x + width, y + height};
+    };
+    if (!settingsWindow) {
+        const RECT bounds = computeBounds(ActiveMonitor(false));
         settingsWindow = CreateWindowExW(
-            WS_EX_APPWINDOW, kSettingsClass, Tr(winpplus::kSettingsTitleZh, winpplus::kSettingsTitleEn),
-            style, x, y, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), this);
+            WS_EX_APPWINDOW, kSettingsClass, Tr(winpplus::kSettingsTitleZh, winpplus::kSettingsTitleEn), style,
+            bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, nullptr, nullptr,
+            GetModuleHandleW(nullptr), this);
         RoundWindow(settingsWindow);
         SendMessageW(settingsWindow, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon));
+    } else {
+        RECT current{};
+        const bool hasRect = GetWindowRect(settingsWindow, &current) != FALSE;
+        const POINT center{(current.left + current.right) / 2, (current.top + current.bottom) / 2};
+        HMONITOR currentMon = hasRect ? MonitorFromPoint(center, MONITOR_DEFAULTTONULL) : nullptr;
+        MONITORINFO currentInfo{sizeof(currentInfo)};
+        const bool onValidWorkArea =
+            currentMon && GetMonitorInfoW(currentMon, &currentInfo) && PtInRect(&currentInfo.rcWork, center);
+        if (!IsWindowVisible(settingsWindow) || !onValidWorkArea) {
+            const HMONITOR targetMon = onValidWorkArea ? currentMon : ActiveMonitor(false);
+            const RECT bounds = computeBounds(targetMon);
+            if (!onValidWorkArea || GetDpiForWindow(settingsWindow) != DpiForMonitor(targetMon)) {
+                SetWindowPos(settingsWindow, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                             bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                LayoutControls(settingsWindow);
+            }
+        }
     }
     RefreshStartupState();
     RefreshSettings();
     ShowWindow(settingsWindow, SW_SHOWNORMAL);
     SetForegroundWindow(settingsWindow);
+}
+
+void Application::SyncUpdateStatus() {
+    if (!updater)
+        return;
+    const bool wasReady = updateView.ReadyToApply();
+    updateView = updater->Snapshot();
+    if (settingsWindow)
+        RefreshSettings();
+    if (menuWindow && updateView.ReadyToApply() != wasReady)
+        RepaintMenus();
+}
+
+void Application::TriggerUpdateRestart(bool reopenSettings) {
+    if (!updater || !updateView.ReadyToApply())
+        return;
+    std::wstring err;
+    if (updater->ApplyAndRelaunch(reopenSettings, err)) {
+        storage.Log(L"UPDATE_RELAUNCH version=" + updateView.version);
+        if (trayWindow)
+            PostMessageW(trayWindow, WM_CLOSE, 0, 0);
+        else
+            PostQuitMessage(0);
+        return;
+    }
+    SyncUpdateStatus();
+    if (err == L"CANCELLED")
+        SetStatus(Tr(L"已取消管理员授权，未执行升级", L"Administrator authorization was canceled; update was not applied"));
+    else
+        SetStatus(Tr(L"启动新版程序失败", L"Could not launch updated application"));
+}
+
+void Application::SetUpdateViewForTest(const winpplus::updater::UpdateStatusView& view) {
+    updateView = view;
+    RefreshSettings();
 }

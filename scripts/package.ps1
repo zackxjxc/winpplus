@@ -57,6 +57,30 @@ try {
         Remove-Item -LiteralPath $resolvedStaging -Recurse -Force
     }
 }
+$exeHash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+$exeSize = (Get-Item -LiteralPath $destination).Length
+$repoSlug = if ($env:GITHUB_REPOSITORY -and $env:GITHUB_REPOSITORY.Trim()) {
+    $env:GITHUB_REPOSITORY.Trim()
+} else {
+    'zackxjxc/winpplus'
+}
+$manifest = [ordered]@{
+    version      = $version
+    published_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    notes        = ''
+    platforms    = [ordered]@{
+        'windows-x86_64' = [ordered]@{
+            filename = 'WinPPlus.exe'
+            sha256   = $exeHash
+            size     = $exeSize
+            url      = "https://github.com/$repoSlug/releases/download/v$version/WinPPlus.exe"
+        }
+    }
+}
+$manifestJson = ($manifest | ConvertTo-Json -Depth 5) -replace "`r`n", "`n"
+[IO.File]::WriteAllText((Join-Path $distribution 'latest.json'), "$manifestJson`n",
+    (New-Object Text.UTF8Encoding $false))
+
 $checksums = @($destination, $archive) | ForEach-Object {
     $hash = Get-FileHash -LiteralPath $_ -Algorithm SHA256
     '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), (Split-Path -Leaf $hash.Path)

@@ -61,6 +61,7 @@ jobs:
             dist/WinPPlus.exe
             dist/WinPPlus-v*-windows-x64.zip
             dist/SHA256SUMS.txt
+            dist/latest.json
           if-no-files-found: error
           retention-days: 14
       - name: Upload regression reports
@@ -109,5 +110,5 @@ jobs:
             fi
           fi
           pwsh ./scripts/get-release-notes.ps1 -Version "$APP_VERSION" > release-notes.md
-          gh release create "$tag" dist/WinPPlus.exe dist/WinPPlus-v*-windows-x64.zip dist/SHA256SUMS.txt \
+          gh release create "$tag" dist/WinPPlus.exe dist/WinPPlus-v*-windows-x64.zip dist/SHA256SUMS.txt dist/latest.json \
             --target "$GITHUB_SHA" --title "WinPPlus $tag" --notes-file release-notes.md --latest

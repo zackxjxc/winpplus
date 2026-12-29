@@ -16,6 +16,11 @@ constexpr COLORREF kAccentLight = RGB(236, 243, 251);
 constexpr COLORREF kSelectedBorder = RGB(150, 190, 235);
 constexpr COLORREF kBorder = RGB(232, 234, 238);
 constexpr COLORREF kHover = RGB(224, 228, 236);
+constexpr COLORREF kAccentHover = RGB(37, 84, 186);
+constexpr COLORREF kDownloadBg = RGB(239, 246, 255);
+constexpr COLORREF kDownloadFill = RGB(191, 219, 254);
+constexpr COLORREF kDownloadBorder = RGB(147, 197, 253);
+constexpr COLORREF kDownloadInk = RGB(29, 78, 216);
 
 struct Canvas {
     HWND window;
@@ -178,7 +183,9 @@ RECT SettingsRect(const Canvas& c, int id) {
     case 102: return c.R(24, 214, c.width - 48, 64);
     case 103: return c.R(24, 302, 165, 32);
     case 104: return c.R(c.width - 144, 20, 120, 32);
-    case 106: return c.R(24, 338, c.width - 48, 32);
+    case 106: return c.R(24, 338, c.width - 172, 32);
+    case 107: return c.R(c.width - 132, 338, 108, 32);
+    case 108: return c.R(c.width - 132, 302, 108, 32);
     default: return {};
     }
 }
@@ -204,7 +211,10 @@ RECT GetSettingsControlRect(HWND hwnd, int controlId) {
 }
 
 int SettingsHitTest(HWND hwnd, POINT point) {
-    for (int id : {100, 101, 102, 103, 104, 106}) {
+    for (int id : {100, 101, 102, 103, 104, 106, 107, 108}) {
+        HWND child = GetDlgItem(hwnd, id);
+        if (child && !IsWindowVisible(child))
+            continue;
         RECT rect = GetSettingsControlRect(hwnd, id);
         if (PtInRect(&rect, point)) return id;
     }
@@ -241,7 +251,8 @@ bool MenuSettingsHitTest(HWND hwnd, POINT point) {
 }
 
 void DrawSettings(HWND hwnd, HDC dc, bool chinese, bool optimize, bool custom,
-    bool startup, int hovered, std::wstring_view status, std::wstring_view startupHint, bool showTrayIcon) {
+    bool startup, int hovered, std::wstring_view status, std::wstring_view startupHint, bool showTrayIcon,
+    const winpplus::updater::UpdateStatusView& update) {
     BufferedPaint paint(hwnd, dc);
     const Canvas c = paint.Get(hwnd);
     Fill(c, c.R(0, 0, c.width, c.height), kWhite);
@@ -270,19 +281,74 @@ void DrawSettings(HWND hwnd, HDC dc, bool chinese, bool optimize, bool custom,
     Rounded(c, c.R(25, 310, 16, 16), 3, startup ? kAccent : kWhite, startup ? kAccent : RGB(175, 181, 190));
     if (startup) Check(c, 27, 312, kWhite);
     Text(c, chinese ? L"开机启动" : L"Start with Windows", c.R(49, 302, 140, 32), 12, kInk);
+    if (update.VisibleInUi()) {
+        const RECT updRect = SettingsRect(c, 108);
+        using winpplus::updater::UpdatePhase;
+        if (update.phase == UpdatePhase::Downloading) {
+            Rounded(c, updRect, 4, kDownloadBg, kDownloadBorder);
+            if (update.progress.has_value() && *update.progress > 0) {
+                const int pct = std::clamp(*update.progress, 0, 100);
+                const int fillRight = updRect.left + MulDiv(updRect.right - updRect.left, pct, 100);
+                const int saved = SaveDC(c.dc);
+                IntersectClipRect(c.dc, updRect.left, updRect.top, fillRight, updRect.bottom);
+                Rounded(c, updRect, 4, kDownloadFill, kDownloadFill);
+                RestoreDC(c.dc, saved);
+                HPEN borderPen = CreatePen(PS_SOLID, std::max(1, c.S(1)), kDownloadBorder);
+                HGDIOBJ oldPen = SelectObject(c.dc, borderPen);
+                HGDIOBJ oldBrush = SelectObject(c.dc, GetStockObject(NULL_BRUSH));
+                RoundRect(c.dc, updRect.left, updRect.top, updRect.right, updRect.bottom, c.S(8), c.S(8));
+                SelectObject(c.dc, oldBrush);
+                SelectObject(c.dc, oldPen);
+                DeleteObject(borderPen);
+            }
+            const std::wstring dlLabel =
+                update.progress.has_value()
+                    ? (chinese ? (L"下载中 " + std::to_wstring(std::clamp(*update.progress, 0, 100)) + L"%")
+                               : (L"Downloading " + std::to_wstring(std::clamp(*update.progress, 0, 100)) + L"%"))
+                    : (chinese ? L"更新包下载中" : L"Downloading…");
+            Text(c, dlLabel, updRect, 11, kDownloadInk, false, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        } else if (update.ReadyToApply()) {
+            const COLORREF bg = hovered == 108 ? kAccentHover : kAccent;
+            Rounded(c, updRect, 4, bg, bg);
+            const std::wstring readyLabel =
+                chinese ? (L"升级 v" + update.version) : (L"Update v" + update.version);
+            Text(c, readyLabel, updRect, 12, kWhite, true, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        } else if (update.phase == UpdatePhase::Applying) {
+            Rounded(c, updRect, 4, kDownloadFill, kDownloadBorder);
+            Text(c, chinese ? L"升级中…" : L"Updating…", updRect, 12, kDownloadInk, false,
+                 DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        }
+    }
     Rounded(c, c.R(25, 346, 16, 16), 3, showTrayIcon ? kAccent : kWhite,
         showTrayIcon ? kAccent : RGB(175, 181, 190));
     if (showTrayIcon) Check(c, 27, 348, kWhite);
-    Text(c, chinese ? L"显示托盘图标" : L"Show tray icon", c.R(49, 338, c.width - 73, 32), 12, kInk);
+    Text(c, chinese ? L"显示托盘图标" : L"Show tray icon", c.R(49, 338, c.width - 196, 32), 12, kInk);
+    Rounded(c, SettingsRect(c, 107), 4, hovered == 107 ? kHover : kWhite, kBorder);
+    Text(c, chinese ? L"退出程序" : L"Exit", SettingsRect(c, 107), 12, kInk, false,
+         DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     constexpr std::array<std::wstring_view, 6> routineStatus{L"自定义菜单已启用", L"Custom menu enabled",
         L"系统菜单优化已启用", L"System menu optimization enabled", L"使用 Windows 默认菜单", L"Using the default Windows menu"};
+    const std::wstring dlDetail = winpplus::updater::FormatDownloadDetail(update, chinese);
+    std::wstring updateHoverTip;
+    if (hovered == 108 && update.ReadyToApply()) {
+        updateHoverTip = update.needsElevation
+                             ? (chinese ? L"点击授权管理员权限并升级到新版本"
+                                        : L"Click to grant admin permission and install update")
+                             : (chinese ? L"新版本已在后台就绪，点击重启生效"
+                                        : L"Update ready in background; click to restart");
+    }
     if (!startupHint.empty())
         Text(c, startupHint, c.R(24, 374, c.width - 48, 28), 11, kMuted, false, DT_LEFT | DT_WORDBREAK);
+    else if (!dlDetail.empty())
+        Text(c, dlDetail, c.R(24, 374, c.width - 48, 28), 11, kMuted, false, DT_LEFT | DT_WORDBREAK);
+    else if (!updateHoverTip.empty())
+        Text(c, updateHoverTip, c.R(24, 374, c.width - 48, 28), 11, kMuted, false, DT_LEFT | DT_WORDBREAK);
     else if (std::find(routineStatus.begin(), routineStatus.end(), status) == routineStatus.end())
         Text(c, status, c.R(24, 374, c.width - 48, 28), 11, kMuted, false, DT_LEFT | DT_WORDBREAK);
 }
 
-void DrawMenu(HWND hwnd, HDC dc, bool chinese, int selected, int current, int hovered, bool preview) {
+void DrawMenu(HWND hwnd, HDC dc, bool chinese, int selected, int current, int hovered, bool preview,
+              bool updateReady) {
     BufferedPaint paint(hwnd, dc);
     const Canvas c = paint.Get(hwnd);
     Fill(c, c.R(0, 0, c.width, c.height), kWhite);
@@ -300,6 +366,8 @@ void DrawMenu(HWND hwnd, HDC dc, bool chinese, int selected, int current, int ho
     DrawTextW(c.dc, L"\uE713", 1, &gearRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(c.dc, previousFont);
     DeleteObject(gearFont);
+    if (updateReady)
+        Circle(c, c.R(c.width - 57, 12, 7, 7), kAccent, kWhite, 1);
     if (hovered == 4) Rounded(c, c.R(c.width - 44, 8, 34, 34), 5, kHover, kHover);
     Line(c, c.width - 31, 21, c.width - 23, 29, kMuted);
     Line(c, c.width - 23, 21, c.width - 31, 29, kMuted);

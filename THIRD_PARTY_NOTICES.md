@@ -1,10 +1,11 @@
 # Third-party notices
 
-WinPPlus uses [MinHook](https://github.com/TsudaKageyu/minhook) for the optional native-menu routing feature.
-MinHook and the included HDE disassembler retain their upstream copyright and license notices.
-See [vendor/minhook/LICENSE.txt](vendor/minhook/LICENSE.txt) and the headers in `vendor/minhook/src/hde`.
+WinPPlus uses [MinHook](https://github.com/TsudaKageyu/minhook) for the optional native-menu routing feature,
+and [nlohmann/json](https://github.com/nlohmann/json) (v3.12.0) for parsing auto-update manifests.
+MinHook, HDE, and nlohmann/json retain their upstream copyright and license notices.
+See [vendor/minhook/LICENSE.txt](vendor/minhook/LICENSE.txt), [vendor/nlohmann/LICENSE.MIT](vendor/nlohmann/LICENSE.MIT), and the headers in `vendor/minhook/src/hde`.
 
-The original implementation and licenses are preserved in `vendor/minhook`; they are not covered by the WinPPlus MIT license.
+The original implementations and licenses are preserved in `vendor/`; they are not covered by the WinPPlus MIT license.
 
 The native routing approach was informed by [Action Center on active display](https://github.com/ereinaimer/windhawk-action-center-active-display).
 WinPPlus has its own application, menu UI, routing controller, and scoped shared-state protocol.
@@ -92,3 +93,27 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## nlohmann/json license text
+
+MIT License
+
+Copyright (c) 2013-2025 Niels Lohmann
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

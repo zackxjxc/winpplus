@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -88,6 +89,20 @@ void PublishDisabled(NativeRouteState* state) {
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->enabled), 0);
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&state->validUntil), 0);
 }
+
+bool IsWindows11OrGreaterBuild() {
+    static const DWORD build = []() -> DWORD {
+        OSVERSIONINFOEXW osvi{sizeof(osvi)};
+        using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        const auto rtlGetVersion =
+            ntdll ? reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
+        if (rtlGetVersion && rtlGetVersion(reinterpret_cast<PRTL_OSVERSIONINFOW>(&osvi)) == 0)
+            return osvi.dwBuildNumber;
+        return 0;
+    }();
+    return build >= 22000;
+}
 } // namespace
 
 struct NativeHookController::Impl {
@@ -146,8 +161,12 @@ struct NativeHookController::Impl {
         bool hookReady{};
     };
 
-    explicit Impl(std::wstring path) : dllPath(std::move(path)) {}
+    explicit Impl(std::wstring path, bool dryRun, std::wstring mappingKey)
+        : dllPath(std::move(path)), dryRunInjection(dryRun), routeMappingName(std::move(mappingKey)) {}
     std::wstring dllPath;
+    bool dryRunInjection{};
+    std::wstring routeMappingName;
+    mutable std::mutex mutex;
     HANDLE mapping{};
     NativeRouteState* state{};
     std::vector<Target> targets;
@@ -164,6 +183,7 @@ struct NativeHookController::Impl {
     std::shared_ptr<LegacyMetrics> legacyMetrics;
     ULONGLONG nextLegacyMetrics{};
     DWORD legacyError{};
+    std::uint64_t routeGeneration{};
 
     bool IsLegacyProject(HWND window) const {
         DWORD pid{};
@@ -231,7 +251,7 @@ struct NativeHookController::Impl {
     bool OpenState() {
         if (state) return true;
         mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-            sizeof(NativeRouteState), winpplus::kRouteStateMapping);
+            sizeof(NativeRouteState), routeMappingName.c_str());
         if (!mapping) {
             error = GetLastError();
             return false;
@@ -449,51 +469,66 @@ struct NativeHookController::Impl {
             error = GetLastError();
             return;
         }
+        const bool win11 = IsWindows11OrGreaterBuild();
+        std::vector<DWORD> shellHostPids;
+        std::vector<DWORD> experienceHostPids;
         PROCESSENTRY32W entry{sizeof(entry)};
         if (Process32FirstW(snapshot, &entry)) {
             do {
-                const bool legacy = _wcsicmp(entry.szExeFile, L"ShellExperienceHost.exe") == 0;
-                if (!legacy && _wcsicmp(entry.szExeFile, L"ShellHost.exe") != 0) continue;
+                const bool experienceHost = _wcsicmp(entry.szExeFile, L"ShellExperienceHost.exe") == 0;
+                const bool shellHost = !experienceHost && _wcsicmp(entry.szExeFile, L"ShellHost.exe") == 0;
+                if (!experienceHost && !shellHost) continue;
                 DWORD targetSession{};
                 if (!ProcessIdToSessionId(entry.th32ProcessID, &targetSession) || targetSession != session) continue;
-                if (legacy) {
-                    legacyShellPid = entry.th32ProcessID;
-                    continue;
-                }
-                HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
-                    PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | SYNCHRONIZE, FALSE, entry.th32ProcessID);
-                if (!process) {
-                    error = GetLastError();
-                    continue;
-                }
-                const ULONGLONG created = CreationTime(process);
-                if (!created) {
-                    error = GetLastError();
-                    CloseHandle(process);
-                    continue;
-                }
-                const auto found = std::find_if(targets.begin(), targets.end(), [&](const Target& target) {
-                    return target.pid == entry.th32ProcessID && target.created == created;
-                });
-                if (found != targets.end()) {
-                    CloseHandle(process);
-                    // A failed attempt remains associated with this process, but
-                    // a transient snapshot/loader error must not disable it for
-                    // the lifetime of ShellHost. Check for an existing module
-                    // again before retrying, so success never adds another ref.
-                    if (!found->loaded && !found->thread && GetTickCount64() >= found->retryAfter) BeginInjection(*found);
-                    continue;
-                }
-                Target target{};
-                target.pid = entry.th32ProcessID;
-                target.created = created;
-                target.process = process;
-                BeginInjection(target);
-                targets.push_back(target);
-                error = ERROR_SUCCESS;
+                if (shellHost)
+                    shellHostPids.push_back(entry.th32ProcessID);
+                else
+                    experienceHostPids.push_back(entry.th32ProcessID);
             } while (Process32NextW(snapshot, &entry));
         }
         CloseHandle(snapshot);
+
+        // Windows 10 routes the immersive CoreWindow externally via ShellExperienceHost.
+        // Windows 11 uses ControlCenterWindow inside ShellHost (24H2+) or ShellExperienceHost (21H2-23H2).
+        if (!win11 && !experienceHostPids.empty())
+            legacyShellPid = experienceHostPids.back();
+        const auto& injectPids = !shellHostPids.empty() ? shellHostPids
+                               : win11                  ? experienceHostPids
+                                                        : shellHostPids;
+        for (DWORD targetPid : injectPids) {
+            HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | SYNCHRONIZE, FALSE, targetPid);
+            if (!process) {
+                error = GetLastError();
+                continue;
+            }
+            const ULONGLONG created = CreationTime(process);
+            if (!created) {
+                error = GetLastError();
+                CloseHandle(process);
+                continue;
+            }
+            const auto found = std::find_if(targets.begin(), targets.end(), [&](const Target& target) {
+                return target.pid == targetPid && target.created == created;
+            });
+            if (found != targets.end()) {
+                CloseHandle(process);
+                // A failed attempt remains associated with this process, but
+                // a transient snapshot/loader error must not disable it for
+                // the lifetime of ShellHost. Check for an existing module
+                // again before retrying, so success never adds another ref.
+                if (!dryRunInjection && !found->loaded && !found->thread && GetTickCount64() >= found->retryAfter) BeginInjection(*found);
+                continue;
+            }
+            Target target{};
+            target.pid = targetPid;
+            target.created = created;
+            target.process = process;
+            if (!dryRunInjection)
+                BeginInjection(target);
+            targets.push_back(target);
+            error = ERROR_SUCCESS;
+        }
         if (previousLegacyPid != legacyShellPid) {
             legacyWindow = nullptr;
             legacyWidthWindow = nullptr;
@@ -501,7 +536,8 @@ struct NativeHookController::Impl {
     }
 };
 
-NativeHookController::NativeHookController(std::wstring dllPath) : impl_(std::make_unique<Impl>(std::move(dllPath))) {}
+NativeHookController::NativeHookController(std::wstring dllPath, bool dryRunInjection, std::wstring mappingName)
+    : impl_(std::make_unique<Impl>(std::move(dllPath), dryRunInjection, std::move(mappingName))) {}
 
 NativeHookController::~NativeHookController() {
     PublishDisabled(impl_->state);
@@ -514,6 +550,7 @@ NativeHookController::~NativeHookController() {
 }
 
 void NativeHookController::Enable(bool enabled) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->enabled = enabled;
     PublishDisabled(impl_->state);
     impl_->CancelLegacyRoute();
@@ -521,10 +558,19 @@ void NativeHookController::Enable(bool enabled) {
     if (!impl_->OpenState()) return;
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&impl_->state->enabled), 1);
     impl_->nextScan = 0;
-    Tick();
+    impl_->Poll();
+    impl_->RouteLegacyFlyout();
+    const ULONGLONG now = GetTickCount64();
+    impl_->nextScan = now + 2000;
+    if (GetFileAttributesW(impl_->dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        impl_->error = ERROR_FILE_NOT_FOUND;
+        return;
+    }
+    impl_->Scan();
 }
 
 void NativeHookController::RouteTo(HMONITOR monitor) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->enabled || !impl_->state) return;
     if (!monitor) {
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&impl_->state->validUntil), 0);
@@ -541,15 +587,25 @@ void NativeHookController::RouteTo(HMONITOR monitor) {
         // override its position during activation, so keep correcting afterward.
         impl_->PositionLegacyFlyout(impl_->legacyWidthWindow, info);
     }
-    // Keep a bound, visible flyout bound through the shell's later layout passes.
+    // Publish a monotonic SeqLock generation so concurrent readers never observe
+    // torn bounds even when two routes occur within the same 15.6 ms tick quantum.
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&impl_->state->enabled), 0);
+    LONG seq = InterlockedIncrement(reinterpret_cast<volatile LONG*>(&impl_->state->sequence));
+    if ((seq & 1) == 0)
+        seq = InterlockedIncrement(reinterpret_cast<volatile LONG*>(&impl_->state->sequence));
+    MemoryBarrier();
     impl_->state->targetMonitorBounds = info.rcMonitor;
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&impl_->state->validUntil),
         static_cast<LONG64>(GetTickCount64() + winpplus::kRouteIntentLifetimeMs));
+    MemoryBarrier();
+    const DWORD published =
+        static_cast<DWORD>(InterlockedIncrement(reinterpret_cast<volatile LONG*>(&impl_->state->sequence)));
+    impl_->routeGeneration = published / 2;
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&impl_->state->enabled), 1);
 }
 
 void NativeHookController::Tick() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->Poll();
     if (!impl_->enabled) return;
     impl_->RouteLegacyFlyout();
@@ -564,6 +620,7 @@ void NativeHookController::Tick() {
 }
 
 bool NativeHookController::Ready() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->enabled && impl_->state && ((impl_->LegacyReady() && !impl_->legacyError) || std::any_of(impl_->targets.begin(), impl_->targets.end(),
         [](const Impl::Target& target) {
             return target.loaded && target.hookReady && !target.error && target.process && WaitForSingleObject(target.process, 0) == WAIT_TIMEOUT;
@@ -571,6 +628,7 @@ bool NativeHookController::Ready() const {
 }
 
 DWORD NativeHookController::LastError() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->legacyError) return impl_->legacyError;
     if (impl_->error) return impl_->error;
     for (const auto& target : impl_->targets) if (target.error) return target.error;
@@ -578,6 +636,7 @@ DWORD NativeHookController::LastError() const {
 }
 
 bool NativeHookController::IsProjectionWindow(HWND window) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->IsLegacyProject(window))
         return true;
     wchar_t cls[128]{};
@@ -588,4 +647,14 @@ bool NativeHookController::IsProjectionWindow(HWND window) const {
     GetWindowThreadProcessId(window, &pid);
     return std::any_of(impl_->targets.begin(), impl_->targets.end(),
                        [pid](const Impl::Target& target) { return target.pid == pid; });
+}
+
+bool NativeHookController::UsesLegacyFlyout() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->legacyShellPid != 0;
+}
+
+std::uint64_t NativeHookController::RouteGeneration() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->routeGeneration;
 }

@@ -4,15 +4,15 @@
 #include <shellapi.h>
 #include <algorithm>
 
-void Application::AddTrayIcon() {
+bool Application::AddTrayIcon() {
     if (!showTrayIcon) {
         if (trayIconAdded) {
             NOTIFYICONDATAW icon{sizeof(icon)};
             icon.hWnd = trayWindow;
             icon.uID = 1;
-            if (!Shell_NotifyIconW(NIM_DELETE, &icon)) {
+            if (!notifyIconFn(NIM_DELETE, &icon)) {
                 SetStatus(Tr(L"无法隐藏托盘图标", L"Could not hide the tray icon"));
-                return;
+                return false;
             }
             trayIconAdded = false;
         }
@@ -20,14 +20,14 @@ void Application::AddTrayIcon() {
             DestroyIcon(trayIcon);
             trayIcon = nullptr;
         }
-        return;
+        return true;
     }
     DWORD lightTheme{}, size = sizeof(lightTheme);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &lightTheme, &size);
     HICON next = modern_ui::CreateAppIcon(GetSystemMetrics(SM_CXSMICON), lightTheme == 0);
     if (!next)
-        return;
+        return false;
     NOTIFYICONDATAW icon{sizeof(icon)};
     icon.hWnd = trayWindow;
     icon.uID = 1;
@@ -35,14 +35,16 @@ void Application::AddTrayIcon() {
     icon.uCallbackMessage = kTrayEvent;
     icon.hIcon = next;
     wcscpy_s(icon.szTip, winpplus::kTrayTip);
-    if (Shell_NotifyIconW(trayIconAdded ? NIM_MODIFY : NIM_ADD, &icon)) {
+    if (notifyIconFn(trayIconAdded ? NIM_MODIFY : NIM_ADD, &icon)) {
         if (trayIcon)
             DestroyIcon(trayIcon);
         trayIcon = next;
         trayIconAdded = true;
-    } else {
-        DestroyIcon(next);
+        return true;
     }
+    DestroyIcon(next);
+    SetStatus(Tr(L"无法显示托盘图标", L"Could not show the tray icon"));
+    return false;
 }
 
 LRESULT Application::TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -60,6 +62,23 @@ LRESULT Application::TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowSettings();
         return 0;
     }
+    if (msg == kUpdateChanged) {
+        SyncUpdateStatus();
+        return 0;
+    }
+    if (msg == kMaskStart) {
+        maskStartFn();
+        return 0;
+    }
+    if (msg == kResetKeys || msg == WM_WTSSESSION_CHANGE) {
+        ResetKeyboardState();
+        return 0;
+    }
+    if (msg == WM_POWERBROADCAST) {
+        if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
+            ResetKeyboardState();
+        return TRUE;
+    }
     if (msg == kKeyAction) {
         switch (static_cast<KeyAction>(wp)) {
         case KeyAction::Open:
@@ -71,9 +90,23 @@ LRESULT Application::TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else
                 ShowMenu();
             break;
+        case KeyAction::CycleReverse:
+            if (menuWindow)
+                ChangeSelection(-1);
+            else
+                ShowMenu();
+            break;
         case KeyAction::Commit:
             if (menuWindow)
                 CommitSelection(true);
+            break;
+        case KeyAction::Confirm:
+            if (menuWindow)
+                CommitSelection(false);
+            break;
+        case KeyAction::Dismiss:
+            if (menuWindow)
+                CloseMenu(true);
             break;
         default:
             break;
@@ -108,6 +141,8 @@ LRESULT Application::TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowSettings();
         if (LOWORD(wp) == 2)
             PostQuitMessage(0);
+        if (LOWORD(wp) == 3)
+            TriggerUpdateRestart(settingsWindow && IsWindowVisible(settingsWindow));
         return 0;
     }
     if (msg == kTrayEvent) {
@@ -115,6 +150,12 @@ LRESULT Application::TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowSettings();
         else if (lp == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
+            if (updateView.ReadyToApply()) {
+                const std::wstring updText =
+                    chinese ? (L"升级到 v" + updateView.version) : (L"Update to v" + updateView.version);
+                AppendMenuW(menu, MF_STRING, 3, updText.c_str());
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
             AppendMenuW(menu, MF_STRING, 1, Tr(L"显示窗口", L"Show window"));
             AppendMenuW(menu, MF_STRING, 2, Tr(L"退出", L"Exit"));
             POINT p{};

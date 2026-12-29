@@ -72,12 +72,14 @@ add_executable(WinPPlus WIN32
     src/modern_ui.cpp
     src/popup_surface.cpp
     src/native_hook_controller.cpp
+    src/updater.cpp
     src/tray_resources.rc
     "${CMAKE_CURRENT_BINARY_DIR}/generated/WinPPlus.manifest"
     tests/app_self_test.cpp
     tests/startup_registration_test.cpp
     "${hook_resource}")
 target_include_directories(WinPPlus PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(WinPPlus SYSTEM PRIVATE vendor)
 # Delay modern UI/scaling imports and the static CRT's CreateFile2 dependency
 # so old systems can reach the version notice. Only an import library is
 # generated here; no extra DLL is distributed.
@@ -90,9 +92,11 @@ add_custom_command(OUTPUT "${legacy_file_import}"
 add_custom_target(winpplus_legacy_file_import DEPENDS "${legacy_file_import}")
 add_dependencies(WinPPlus winpplus_legacy_file_import)
 target_link_libraries(WinPPlus PRIVATE winpplus_build_options
-    "${legacy_file_import}" delayimp user32 gdi32 gdiplus shell32 dwmapi shcore ole32 oleaut32 advapi32)
+    "${legacy_file_import}" delayimp user32 gdi32 gdiplus shell32 dwmapi shcore ole32 oleaut32 advapi32
+    winhttp bcrypt ws2_32)
 target_link_options(WinPPlus PRIVATE /ENTRY:wWinMainCRTStartup /PDBALTPATH:WinPPlus.pdb
-    /DELAYLOAD:user32.dll /DELAYLOAD:api-ms-win-shcore-scaling-l1-1-1.dll
+    /DELAYLOAD:user32.dll /DELAYLOAD:winhttp.dll /DELAYLOAD:bcrypt.dll
+    /DELAYLOAD:api-ms-win-shcore-scaling-l1-1-1.dll
     /DELAYLOAD:api-ms-win-core-file-l1-2-0.dll)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT WinPPlus)
 

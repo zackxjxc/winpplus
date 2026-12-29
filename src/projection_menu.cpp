@@ -4,20 +4,39 @@
 
 #include <windowsx.h>
 
+namespace {
+int HitMenuControl(HWND hwnd, POINT point) {
+    if (modern_ui::MenuSettingsHitTest(hwnd, point))
+        return 5;
+    if (modern_ui::MenuCloseHitTest(hwnd, point))
+        return 4;
+    return modern_ui::MenuHitTest(hwnd, point);
+}
+} // namespace
+
 void Application::RepaintMenus() {
     for (HWND hwnd : menus)
         InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-void Application::CloseMenu() {
+void Application::CloseMenu(bool resetChord) {
     closingMenu = true;
     const auto windows = menus;
     menus.clear();
     menuWindow = nullptr;
-    router.MenuClosed();
+    {
+        std::lock_guard<std::mutex> lock(routerMutex);
+        if (resetChord)
+            router.DismissMenu();
+        else
+            router.MenuClosed();
+    }
     hoverEnabled = false;
     hovered = -1;
     hoveredMenu = nullptr;
+    pressedMenu = nullptr;
+    pressedTarget = -2;
+    menuCycled = false;
     menuPreviewSession = false;
     for (HWND hwnd : windows) {
         if (IsWindow(hwnd)) {
@@ -33,7 +52,7 @@ void Application::CommitSelection(bool releasedWin) {
         return;
     // WM_DISPLAYCHANGE dismisses stale menus. Use the opening snapshot here so
     // releasing Win never waits for a graphics-driver query on the UI thread.
-    if (releasedWin && selected == currentMode) {
+    if (releasedWin && !menuCycled && selected == currentMode) {
         RepaintMenus();
         storage.Log(L"RELEASE_NO_CHANGE keep-menu");
         return;
@@ -71,16 +90,22 @@ void Application::ShowMenu(bool visualPreview) {
     if ((!customMode && !visualPreview) || menuWindow)
         return;
     if (displaySwitch.Pending()) {
-        router.MenuClosed();
+        {
+            std::lock_guard<std::mutex> lock(routerMutex);
+            router.MenuClosed();
+        }
         SetStatus(Tr(L"显示配置正在切换，请稍候", L"Display configuration is changing"));
         return;
     }
     menuPreviewSession = visualPreview;
+    menuCycled = false;
     const auto display = QueryCurrentDisplayState();
     currentMode = display.mode;
     selected = currentMode < 0 ? 0 : currentMode;
     hovered = -1;
     hoveredMenu = nullptr;
+    pressedMenu = nullptr;
+    pressedTarget = -2;
     hoverEnabled = false;
     GetCursorPos(&initialCursor);
     HMONITOR active = triggerMonitor ? triggerMonitor : ActiveMonitor(false);
@@ -122,15 +147,22 @@ void Application::ShowMenu(bool visualPreview) {
     }
     openingMenu = false;
     if (menuWindow) {
-        SetForegroundWindow(menuWindow);
-        SetFocus(menuWindow);
-    } else
+        {
+            std::lock_guard<std::mutex> lock(routerMutex);
+            router.MenuOpened();
+        }
+        if (foregroundFn(menuWindow))
+            SetFocus(menuWindow);
+    } else {
+        std::lock_guard<std::mutex> lock(routerMutex);
         router.MenuClosed();
+    }
     storage.Log(L"MENU_OPEN count=" + std::to_wstring(menus.size()) + L" current=" +
                 std::to_wstring(currentMode) + L" " + display.summary);
 }
 
 void Application::ChangeSelection(int delta) {
+    menuCycled = true;
     selected = (selected + delta + 4) % 4;
     hovered = -1;
     hoveredMenu = nullptr;
@@ -156,7 +188,8 @@ LRESULT Application::MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
         const int menuHover = hoveredMenu == hwnd ? hovered : -1;
-        modern_ui::DrawMenu(hwnd, dc, chinese, selected, currentMode, menuHover, menuPreviewSession);
+        modern_ui::DrawMenu(hwnd, dc, chinese, selected, currentMode, menuHover, menuPreviewSession,
+                            updateView.ReadyToApply());
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -188,27 +221,37 @@ LRESULT Application::MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hovered = -1;
         RepaintMenus();
         return 0;
-    case WM_LBUTTONUP: {
+    case WM_LBUTTONDOWN: {
         const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (modern_ui::MenuSettingsHitTest(hwnd, point)) {
-            CloseMenu();
+        pressedMenu = hwnd;
+        pressedTarget = HitMenuControl(hwnd, point);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        const HWND downMenu = pressedMenu;
+        const int downTarget = pressedTarget;
+        pressedMenu = nullptr;
+        pressedTarget = -2;
+        const POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const int releaseTarget = HitMenuControl(hwnd, point);
+        if (downMenu != hwnd || downTarget != releaseTarget || releaseTarget < 0)
+            return 0;
+        if (releaseTarget == 5) {
+            CloseMenu(true);
             ShowSettings();
             return 0;
         }
-        if (modern_ui::MenuCloseHitTest(hwnd, point)) {
-            CloseMenu();
+        if (releaseTarget == 4) {
+            CloseMenu(true);
             return 0;
         }
-        const int index = modern_ui::MenuHitTest(hwnd, point);
-        if (index >= 0) {
-            selected = index;
-            CommitSelection(false);
-        }
+        selected = releaseTarget;
+        CommitSelection(false);
         return 0;
     }
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
-            CloseMenu();
+            CloseMenu(true);
             return 0;
         }
         if (wp == VK_UP || wp == VK_LEFT) {

@@ -39,13 +39,30 @@ SwitchStart DisplaySwitch::Start(int mode) {
                     if (operation->error != ERROR_SUCCESS)
                         operation->result = SwitchUpdate::Failed;
                     else {
-                        while (!operation->cancel.load() && GetTickCount64() - operation->started < timeout) {
-                            operation->actual = query();
-                            if (operation->actual.mode == mode) {
-                                operation->result = SwitchUpdate::Confirmed;
-                                break;
+                        const DisplayState baseline = query();
+                        if (baseline.mode == mode) {
+                            operation->actual = baseline;
+                            operation->result = SwitchUpdate::Confirmed;
+                        } else {
+                            int unchangedSinglePolls = 0;
+                            while (!operation->cancel.load() && GetTickCount64() - operation->started < timeout) {
+                                Sleep(150);
+                                if (operation->cancel.load())
+                                    break;
+                                operation->actual = query();
+                                if (operation->actual.mode == mode) {
+                                    operation->result = SwitchUpdate::Confirmed;
+                                    break;
+                                }
+                                if (baseline.activePathCount <= 1 && operation->actual.activePathCount <= 1 &&
+                                    operation->actual.mode == baseline.mode &&
+                                    operation->actual.summary == baseline.summary) {
+                                    if (++unchangedSinglePolls >= 5)
+                                        break;
+                                } else {
+                                    unchangedSinglePolls = 0;
+                                }
                             }
-                            Sleep(150);
                         }
                     }
                 }

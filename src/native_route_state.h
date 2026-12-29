@@ -11,6 +11,7 @@ inline constexpr ULONGLONG kRouteIntentLifetimeMs = 1500;
 struct alignas(8) NativeRouteState {
     DWORD enabled{};
     RECT targetMonitorBounds{};
+    DWORD sequence{};
     ULONGLONG validUntil{};
 };
 

@@ -16,8 +16,14 @@ const volatile winpplus::NativeRouteState* routeState{};
 
 void Log(const wchar_t* text) {
     wchar_t temp[MAX_PATH]{}; GetTempPathW(ARRAYSIZE(temp), temp);
-    std::wstring path = std::wstring(temp) + L"WinPPlus.Hook.log";
-    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring base = std::wstring(temp) + L"WinPPlus.Hook.log";
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (GetFileAttributesExW(base.c_str(), GetFileExInfoStandard, &attr) &&
+        (attr.nFileSizeHigh > 0 || attr.nFileSizeLow >= 512 * 1024)) {
+        const std::wstring backup = base + L".old";
+        MoveFileExW(base.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    HANDLE file = CreateFileW(base.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st{}; GetLocalTime(&st); wchar_t line[1024]{};
     swprintf_s(line, L"%04u-%02u-%02u %02u:%02u:%02u.%03u %s\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, text);
@@ -40,6 +46,8 @@ bool ReadRoute(RECT& bounds) {
         if (!routeState) { CloseHandle(routeMapping); routeMapping = nullptr; return false; }
     }
     if (!routeState->enabled) return false;
+    const DWORD sequence = routeState->sequence;
+    if (!sequence || (sequence & 1u) != 0) return false;
     MemoryBarrier();
     const ULONGLONG validUntil = routeState->validUntil;
     const ULONGLONG now = GetTickCount64();
@@ -49,7 +57,8 @@ bool ReadRoute(RECT& bounds) {
     bounds.right = routeState->targetMonitorBounds.right;
     bounds.bottom = routeState->targetMonitorBounds.bottom;
     MemoryBarrier();
-    return routeState->enabled && routeState->validUntil == validUntil && bounds.right > bounds.left && bounds.bottom > bounds.top;
+    return routeState->enabled && routeState->sequence == sequence && routeState->validUntil == validUntil &&
+           bounds.right > bounds.left && bounds.bottom > bounds.top;
 }
 
 BOOL WINAPI HookedSetWindowPos(HWND hwnd, HWND insertAfter, int x, int y, int cx, int cy, UINT flags) {

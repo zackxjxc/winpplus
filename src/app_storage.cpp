@@ -73,8 +73,34 @@ std::wstring AppStorage::ExtractHook() const {
 }
 
 void AppStorage::Log(const std::wstring& message) const {
-    std::error_code error;
-    std::filesystem::create_directories(root_, error);
-    std::wofstream file(root_ / L"app.log", std::ios::app);
-    file << GetTickCount64() << L" " << message << L"\n";
+    const std::wstring line = std::to_wstring(GetTickCount64()) + L" " + message + L"\n";
+    const int bytes =
+        WideCharToMultiByte(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0)
+        return;
+    std::string utf8(static_cast<size_t>(bytes), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), utf8.data(), bytes, nullptr,
+                             nullptr))
+        return;
+    const auto logPath = (root_ / L"app.log").wstring();
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &attr) &&
+        (attr.nFileSizeHigh > 0 || attr.nFileSizeLow >= 512 * 1024)) {
+        const auto backupPath = (root_ / L"app.log.old").wstring();
+        MoveFileExW(logPath.c_str(), backupPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    HANDLE file = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        std::error_code error;
+        std::filesystem::create_directories(root_, error);
+        if (!error)
+            file = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    DWORD written{};
+    WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    CloseHandle(file);
 }

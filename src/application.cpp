@@ -5,31 +5,71 @@
 #include <shellscalingapi.h>
 #include <dwmapi.h>
 #include <algorithm>
+#include <utility>
+
+namespace {
+std::filesystem::path MakeSelfTestRoot(bool enabled) {
+    if (!enabled)
+        return {};
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(ARRAYSIZE(temp), temp);
+    return std::filesystem::path(temp) /
+           (L"WinPPlus-SelfTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64()));
+}
+
+void SetSessionNotification(HWND hwnd, bool enable, bool& registered) {
+    if (!hwnd)
+        return;
+    HMODULE wts = LoadLibraryW(L"wtsapi32.dll");
+    if (!wts)
+        return;
+    if (enable && !registered) {
+        using RegisterFn = BOOL(WINAPI*)(HWND, DWORD);
+        if (const auto reg = reinterpret_cast<RegisterFn>(GetProcAddress(wts, "WTSRegisterSessionNotification")))
+            registered = reg(hwnd, 0) != FALSE;
+    } else if (!enable && registered) {
+        using UnregisterFn = BOOL(WINAPI*)(HWND);
+        if (const auto unreg =
+                reinterpret_cast<UnregisterFn>(GetProcAddress(wts, "WTSUnRegisterSessionNotification")))
+            unreg(hwnd);
+        registered = false;
+    }
+    FreeLibrary(wts);
+}
+} // namespace
 
 Application* Application::keyboardOwner{};
 
 Application::Application(AppOptions options)
-    : options_(options), dryRun(options.dryRun), selfTest(options.selfTest), previewMenu(options.preview) {
+    : options_(std::move(options)),
+      selfTestRoot_(MakeSelfTestRoot(options_.selfTest)),
+      storage(options_.selfTest ? AppStorage(selfTestRoot_) : AppStorage()),
+      dryRun(options_.dryRun),
+      selfTest(options_.selfTest),
+      previewMenu(options_.preview) {
     keyboardOwner = this;
 }
 
 Application::~Application() {
+    if (updater)
+        updater->Stop();
+    updater.reset();
     if (nativeHook)
         nativeHook->Enable(false);
     CloseMenu();
-    if (keyboardHook)
-        UnhookWindowsHookEx(keyboardHook);
-    keyboardHook = nullptr;
+    StopKeyboardHook();
     if (settingsWindow)
         DestroyWindow(settingsWindow);
     if (trayWindow) {
+        SetSessionNotification(trayWindow, false, wtsRegistered);
         KillTimer(trayWindow, 1);
         KillTimer(trayWindow, 2);
         if (trayIconAdded) {
             NOTIFYICONDATAW icon{sizeof(icon)};
             icon.hWnd = trayWindow;
             icon.uID = 1;
-            Shell_NotifyIconW(NIM_DELETE, &icon);
+            notifyIconFn(NIM_DELETE, &icon);
         }
         DestroyWindow(trayWindow);
     }
@@ -40,6 +80,10 @@ Application::~Application() {
         DestroyIcon(trayIcon);
     if (instanceMutex)
         CloseHandle(instanceMutex);
+    if (!selfTestRoot_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(selfTestRoot_, ec);
+    }
     keyboardOwner = nullptr;
 }
 
@@ -68,6 +112,11 @@ LRESULT CALLBACK Application::TrayCallback(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
 LRESULT CALLBACK Application::KeyboardCallback(int code, WPARAM wp, LPARAM lp) {
     return keyboardOwner ? keyboardOwner->KeyboardProc(code, wp, lp) : CallNextHookEx(nullptr, code, wp, lp);
+}
+
+void CALLBACK Application::DesktopSwitchCallback(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (keyboardOwner && keyboardOwner->trayWindow)
+        PostMessageW(keyboardOwner->trayWindow, kResetKeys, 0, 0);
 }
 
 LRESULT CALLBACK Application::SettingButtonCallback(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -177,55 +226,144 @@ LRESULT Application::KeyboardProc(int code, WPARAM wp, LPARAM lp) {
     const bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN, up = wp == WM_KEYUP || wp == WM_SYSKEYUP;
     if (!down && !up)
         return CallNextHookEx(keyboardHook, code, wp, lp);
-    if (!selfTest && down && key->vkCode == 'P')
-        router.ReconcileWinState();
-    const auto decision = router.Feed(key->vkCode, down);
-    if (optimizeMode && nativeHook && down &&
-        ((router.WinHeld() && key->vkCode != 'P' && key->vkCode != VK_LWIN && key->vkCode != VK_RWIN) ||
-         key->vkCode == VK_ESCAPE)) {
+    KeyDecision decision{};
+    bool cancelNative = false;
+    HMONITOR routeMonitor{};
+    {
+        std::lock_guard<std::mutex> lock(routerMutex);
+        decision = selfTest ? router.Feed(key->vkCode, down) : router.FeedLive(key->vkCode, down);
+        if (optimizeMode && down &&
+            ((router.WinHeld() && !KeyboardRouter::IsModifierOrProjectionKey(key->vkCode)) ||
+             key->vkCode == VK_ESCAPE)) {
+            router.CancelNativeGesture();
+            nativeTriggerMonitor = nullptr;
+            cancelNative = true;
+        }
+        if (decision.action == KeyAction::NativeRoute) {
+            if (decision.beginNativeRoute || !nativeTriggerMonitor)
+                nativeTriggerMonitor = ActiveMonitor(true);
+            routeMonitor = nativeTriggerMonitor;
+        }
+        if (up && !router.WinHeld())
+            nativeTriggerMonitor = nullptr;
+        if (decision.action == KeyAction::Open)
+            triggerMonitor = ActiveMonitor(false);
+    }
+    if (cancelNative && nativeHook) {
         nativeHook->RouteTo(nullptr);
-        router.CancelNativeGesture();
-        nativeTriggerMonitor = nullptr;
         nativeFastUntil = 0;
-        KillTimer(trayWindow, 2);
+        if (trayWindow)
+            KillTimer(trayWindow, 2);
     }
     if (decision.action == KeyAction::NativeRoute && nativeHook) {
-        if (decision.beginNativeRoute || !nativeTriggerMonitor)
-            nativeTriggerMonitor = ActiveMonitor(true);
-        nativeHook->RouteTo(nativeTriggerMonitor);
+        nativeHook->RouteTo(routeMonitor);
         // Only the opening gesture needs a short, faster poll. Keep the normal
         // background timer at 250 ms when no native menu is being opened.
         nativeFastUntil = GetTickCount64() + 2000;
-        SetTimer(trayWindow, 2, 16, nullptr);
+        if (trayWindow)
+            SetTimer(trayWindow, 2, 16, nullptr);
     }
-    if (up && !router.WinHeld())
-        nativeTriggerMonitor = nullptr;
-    if (decision.action == KeyAction::Open)
-        triggerMonitor = ActiveMonitor(false);
-    if (decision.maskStart && !selfTest)
-        MaskStartMenu();
-    if (decision.action != KeyAction::None && decision.action != KeyAction::NativeRoute)
+    if (decision.maskStart && !selfTest && trayWindow)
+        PostMessageW(trayWindow, kMaskStart, 0, 0);
+    if (decision.action != KeyAction::None && decision.action != KeyAction::NativeRoute && trayWindow)
         PostMessageW(trayWindow, kKeyAction, static_cast<WPARAM>(decision.action), 0);
     return decision.consume ? 1 : CallNextHookEx(keyboardHook, code, wp, lp);
 }
 
-void Application::ConfigureModes() {
-    CloseMenu();
-    nativeTriggerMonitor = nullptr;
-    nativeFastUntil = 0;
-    KillTimer(trayWindow, 2);
-    router.Mode(customMode, optimizeMode);
-    if (!selfTest)
-        router.Synchronize();
-    if (nativeHook)
-        nativeHook->Enable(optimizeMode);
-    if (!selfTest && (customMode || optimizeMode) && !keyboardHook)
-        keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardCallback, GetModuleHandleW(nullptr), 0);
-    if (!customMode && !optimizeMode && keyboardHook) {
+bool Application::StartKeyboardHook() {
+    if (hookInstalled)
+        return true;
+    StopKeyboardHook();
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ready)
+        return false;
+    bool installed = false;
+    try {
+        hookThread = std::thread([this, ready, &installed]() {
+            MSG msg{};
+            PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            hookThreadId = GetCurrentThreadId();
+            keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardCallback, GetModuleHandleW(nullptr), 0);
+            installed = keyboardHook != nullptr;
+            HWINEVENTHOOK desktopHook{};
+            if (installed) {
+                desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
+                                              DesktopSwitchCallback, 0, 0, WINEVENT_OUTOFCONTEXT);
+            }
+            SetEvent(ready);
+            if (!installed)
+                return;
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (desktopHook)
+                UnhookWinEvent(desktopHook);
+            if (keyboardHook) {
+                UnhookWindowsHookEx(keyboardHook);
+                keyboardHook = nullptr;
+            }
+        });
+    } catch (...) {
+        CloseHandle(ready);
+        return false;
+    }
+    WaitForSingleObject(ready, INFINITE);
+    CloseHandle(ready);
+    hookInstalled = installed;
+    if (!hookInstalled)
+        StopKeyboardHook();
+    return hookInstalled;
+}
+
+void Application::StopKeyboardHook() {
+    if (hookThread.joinable()) {
+        if (hookThreadId)
+            PostThreadMessageW(hookThreadId, WM_QUIT, 0, 0);
+        hookThread.join();
+    }
+    hookThreadId = 0;
+    hookInstalled = false;
+    if (keyboardHook) {
         UnhookWindowsHookEx(keyboardHook);
         keyboardHook = nullptr;
     }
-    if (!selfTest && (customMode || optimizeMode) && !keyboardHook) {
+}
+
+void Application::ResetKeyboardState() {
+    {
+        std::lock_guard<std::mutex> lock(routerMutex);
+        router.ResetKeys();
+        nativeTriggerMonitor = nullptr;
+    }
+    nativeFastUntil = 0;
+    if (trayWindow)
+        KillTimer(trayWindow, 2);
+    if (nativeHook)
+        nativeHook->RouteTo(nullptr);
+    if (menuWindow)
+        CloseMenu(true);
+}
+
+void Application::ConfigureModes() {
+    CloseMenu();
+    nativeFastUntil = 0;
+    if (trayWindow)
+        KillTimer(trayWindow, 2);
+    {
+        std::lock_guard<std::mutex> lock(routerMutex);
+        nativeTriggerMonitor = nullptr;
+        router.Mode(customMode, optimizeMode);
+        if (!selfTest)
+            router.Synchronize();
+    }
+    if (nativeHook)
+        nativeHook->Enable(optimizeMode);
+    if (!selfTest && (customMode || optimizeMode) && !hookInstalled)
+        StartKeyboardHook();
+    if (!customMode && !optimizeMode && hookInstalled)
+        StopKeyboardHook();
+    if (!selfTest && (customMode || optimizeMode) && !hookInstalled) {
         customMode = false;
         optimizeMode = false;
         if (nativeHook)
@@ -239,6 +377,18 @@ void Application::ConfigureModes() {
 }
 
 void Application::Tick() {
+    if (menuWindow && !previewMenu && !openingMenu && !closingMenu) {
+        bool winHeld = false;
+        {
+            std::lock_guard<std::mutex> lock(routerMutex);
+            winHeld = router.WinHeld();
+        }
+        if (!winHeld) {
+            HWND focus = GetForegroundWindow();
+            if (std::find(menus.begin(), menus.end(), focus) == menus.end())
+                CloseMenu();
+        }
+    }
     if (!selfTest && settingsWindow && IsWindowVisible(settingsWindow) && GetTickCount64() >= nextStartupCheck)
         RefreshStartupState();
     if (nativeHook && optimizeMode) {
@@ -273,8 +423,13 @@ int Application::Run(HINSTANCE instance) {
     if (selfTest) {
         std::error_code error;
         std::filesystem::create_directories(storage.Root(), error);
-        return RunSelfTests();
+        const int exitCode = RunSelfTests();
+        if (!selfTestRoot_.empty())
+            std::filesystem::remove_all(selfTestRoot_, error);
+        return exitCode;
     }
+    if (options_.waitPid != 0)
+        winpplus::updater::WaitForProcessExit(options_.waitPid, 15000);
     instanceMutex = CreateMutexW(nullptr, TRUE, winpplus::kSingleton);
     if (!instanceMutex)
         return 1;
@@ -291,7 +446,17 @@ int Application::Run(HINSTANCE instance) {
                                  nullptr, nullptr, instance, this);
     if (!trayWindow)
         return 1;
+    SetSessionNotification(trayWindow, true, wtsRegistered);
     nativeHook = std::make_unique<NativeHookController>(storage.ExtractHook());
+    if (!options_.preview) {
+        wchar_t exePath[32768]{};
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
+        if (exeLen > 0 && exeLen < ARRAYSIZE(exePath)) {
+            updater = std::make_unique<winpplus::updater::UpdateCoordinator>(
+                storage.Root(), std::filesystem::path(exePath), trayWindow, kUpdateChanged);
+            updater->Start();
+        }
+    }
     AddTrayIcon();
     ConfigureModes();
     SetTimer(trayWindow, 1, 250, nullptr);
@@ -309,14 +474,22 @@ int Application::Run(HINSTANCE instance) {
         if (settingsWindow && IsWindowVisible(settingsWindow) &&
             (msg.hwnd == settingsWindow || IsChild(settingsWindow, msg.hwnd)) && msg.message == WM_KEYDOWN &&
             msg.wParam == VK_TAB) {
-            const auto& ids = kSettingsControls;
-            const int count = static_cast<int>(ids.size());
-            const auto found = std::find(ids.begin(), ids.end(), GetDlgCtrlID(GetFocus()));
-            const bool reverse = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            int index = found == ids.end()
-                            ? (reverse ? count - 1 : 0)
-                            : (static_cast<int>(found - ids.begin()) + (reverse ? count - 1 : 1)) % count;
-            SetFocus(GetDlgItem(settingsWindow, ids[static_cast<size_t>(index)]));
+            std::vector<HWND> focusable;
+            for (int id : kSettingsControls) {
+                HWND ctrl = GetDlgItem(settingsWindow, id);
+                if (ctrl && IsWindowVisible(ctrl) && IsWindowEnabled(ctrl))
+                    focusable.push_back(ctrl);
+            }
+            if (!focusable.empty()) {
+                const int count = static_cast<int>(focusable.size());
+                const auto found = std::find(focusable.begin(), focusable.end(), GetFocus());
+                const bool reverse = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                const int index =
+                    found == focusable.end()
+                        ? (reverse ? count - 1 : 0)
+                        : (static_cast<int>(found - focusable.begin()) + (reverse ? count - 1 : 1)) % count;
+                SetFocus(focusable[static_cast<size_t>(index)]);
+            }
         } else {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

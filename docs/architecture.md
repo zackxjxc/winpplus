@@ -4,7 +4,7 @@
 
 `CMakeLists.txt` 定义应用、Hook DLL 和静态 MinHook 三个目标，统一维护 C++20、Unicode、UTF-8、警告等级、SDK 和静态 CRT。`CMakePresets.json` 提供 Windows x64 配置、Debug/Release 构建和 CTest 测试预设；可用 Visual Studio 直接打开文件夹。
 
-Hook 目标先构建，CMake 再生成对应配置的 `hook_resource.rc`，将 DLL 嵌入应用。资源生成规则直接依赖 DLL，DLL 更新时重新生成并编译资源。`tray_resources.rc` 只维护图标及版本资源，图标路径由 CMake 生成，和构建工作目录无关。`scripts/package.ps1` 构建并测试 Release，使用 `cmake --install` 将分发文件安装到临时目录，再生成单 EXE、便携 ZIP 和 SHA-256 校验文件。ZIP 最外层只有 `WinPPlus/` 文件夹，包含程序、中英文 README、项目许可和第三方许可全文。脚本在打包后校验目录结构。运行时不依赖 WinUI 或 .NET。链接器仅在程序中记录 PDB 文件名，不嵌入本地构建目录。
+Hook 目标先构建，CMake 再生成对应配置的 `hook_resource.rc`，将 DLL 嵌入应用。资源生成规则直接依赖 DLL，DLL 更新时重新生成并编译资源。`tray_resources.rc` 只维护图标及版本资源，图标路径由 CMake 生成，和构建工作目录无关。`scripts/package.ps1` 构建并测试 Release，使用 `cmake --install` 将分发文件安装到临时目录，再生成单 EXE、便携 ZIP、SHA-256 校验文件及自动更新清单 `latest.json`。ZIP 最外层只有 `WinPPlus/` 文件夹，包含程序、中英文 README、项目许可和第三方许可全文。脚本在打包后校验目录结构。运行时不依赖 WinUI 或 .NET。链接器仅在程序中记录 PDB 文件名，不嵌入本地构建目录。
 
 根目录 `VERSION` 是软件版本的唯一来源。CMake 校验版本后通过 `configure_file` 在构建目录生成版本头文件及 DPI/权限清单，并在 VERSION 变化时自动重新配置；内容不变时不重写生成文件。构建中间文件和程序分别位于 `out/build/`、`out/build/bin/<配置>/`，默认使用已安装的 Visual Studio 工具集和 Windows SDK 10.0.26100.0。CMake 最低版本为 3.25，VS 2026 生成器需要 4.2。
 
@@ -22,6 +22,7 @@ Hook 目标先构建，CMake 再生成对应配置的 `hook_resource.rc`，将 D
 | `src/projection_menu.cpp` | 多屏菜单窗口、同步选择、鼠标与键盘、无操作确认和预览保护 |
 | `src/modern_ui.h/.cpp` | GDI 绘制、DPI 尺寸和点击区域，不执行显示切换 |
 | `src/keyboard_router.h` | Win+P 状态机和其他快捷键透传规则 |
+| `src/updater.h/.cpp` | 基于原生 WinHTTP/BCrypt 的自动更新、系统代理探测、SHA-256 校验与静默预替换 |
 | `src/app_storage.h/.cpp` | 配置、日志与嵌入 DLL 释放 |
 | `src/startup_registration.h/.cpp` | 当前用户 Run 登记、路径和参数检查、Windows 禁用状态与读回核验 |
 | `src/display_state.h/.cpp` | 查询实际 CCD 拓扑，区分内部、外部、复制、扩展及混合布局 |
